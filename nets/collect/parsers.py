@@ -7,17 +7,117 @@ funktioniert: diese Pakete bekommt jeder Port zu sehen.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import re
+import subprocess
+import time
 from typing import Iterable
 
 from scapy.layers.dhcp import BOOTP, DHCP
 from scapy.layers.dns import DNS
 from scapy.layers.inet6 import ICMPv6ND_NA, ICMPv6ND_NS, ICMPv6ND_RA, IPv6
-from scapy.layers.l2 import ARP, Ether
+from scapy.layers.l2 import ARP, Dot1Q, Ether
 from scapy.packet import Packet
 
 from ..store import Observation
 from ..util import norm_mac
+
+# ------------------------------------------------------------ geroutete Rahmen
+
+
+class LinkNetworks:
+    """Welche IPv4-Netze an welchem Interface direkt anliegen.
+
+    Gebraucht fuer eine einzige Frage: Kann die Absender-MAC eines Rahmens
+    ueberhaupt zu seiner Absender-IP gehoeren? Nur wenn die IP im Segment des
+    Interfaces liegt, auf dem der Rahmen ankam. Sonst hat ein Router das Paket
+    weitergeleitet und dabei *seine* MAC eingesetzt -- die IP gehoert dann
+    jemand ganz anderem.
+
+    Gelesen wird `ip -j -4 addr`, gepuffert fuer zwei Minuten, damit eine neue
+    DHCP-Adresse nicht erst nach einem Neustart greift.
+    """
+
+    TTL = 120.0
+
+    def __init__(self) -> None:
+        self._nets: dict[str, list[ipaddress.IPv4Network]] = {}
+        self._loaded = float("-inf")
+        self._fixed = False
+
+    def use(self, mapping: dict[str, list[str]] | None) -> None:
+        """Feste Zuordnung statt Systemabfrage (Tests). None kehrt zum System zurueck."""
+        if mapping is None:
+            self._nets, self._loaded, self._fixed = {}, float("-inf"), False
+            return
+        self._nets = {
+            iface: [ipaddress.ip_network(n, strict=False) for n in nets]
+            for iface, nets in mapping.items()
+        }
+        self._fixed = True
+
+    def of(self, iface: str) -> list[ipaddress.IPv4Network]:
+        if not self._fixed and time.monotonic() - self._loaded > self.TTL:
+            self._nets = _read_ipv4_networks()
+            self._loaded = time.monotonic()
+        return self._nets.get(iface, [])
+
+
+def _read_ipv4_networks() -> dict[str, list[ipaddress.IPv4Network]]:
+    try:
+        out = subprocess.run(["ip", "-j", "-4", "addr"], capture_output=True,
+                             timeout=3, check=False).stdout
+        data = json.loads(out or b"[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    result: dict[str, list[ipaddress.IPv4Network]] = {}
+    for iface in data:
+        nets = []
+        for addr in iface.get("addr_info", []):
+            # Eine /32 sagt nichts darueber, wer sonst noch im Segment steht --
+            # damit galt jeder Nachbar als geroutet.
+            if addr.get("family") != "inet" or int(addr.get("prefixlen", 32)) >= 32:
+                continue
+            try:
+                nets.append(ipaddress.ip_network(f"{addr['local']}/{addr['prefixlen']}",
+                                                 strict=False))
+            except (KeyError, ValueError):
+                continue
+        if nets:
+            result[iface.get("ifname", "")] = nets
+    return result
+
+
+LINK_NETWORKS = LinkNetworks()
+
+
+def forwarded_by_router(pkt: Packet) -> bool:
+    """True, wenn die Absender-MAC nicht zur IPv4-Quelle gehoeren kann.
+
+    So sieht Multicast aus, das ein Router aus einem anderen VLAN herueberholt
+    (IGMP-Proxy, Multicast-Routing, manche mDNS-Repeater): die IP des
+    eigentlichen Absenders bleibt stehen, die MAC ist die des Routers. Der
+    A-Record passt dann zur IP-Quelle, und die bisherige Reflector-Pruefung
+    sah nichts Verdaechtiges -- der Router bekam die Adresse und den Namen.
+
+    Im Zweifel False: ohne Interface, ohne eigene IPv4 darauf (ein reiner
+    Lausch-Port fuer ein VLAN) oder bei einem getaggten Rahmen von einem Trunk
+    laesst sich nicht sagen, welches Segment gemeint ist.
+    """
+    if not pkt.haslayer("IP") or pkt.haslayer(Dot1Q):
+        return False
+    iface = getattr(pkt, "sniffed_on", None)
+    if not iface:
+        return False
+    try:
+        src = ipaddress.IPv4Address(pkt["IP"].src)
+    except ValueError:
+        return False
+    if src.is_unspecified or src.is_link_local or src.is_loopback:
+        return False
+    nets = LINK_NETWORKS.of(str(iface))
+    return bool(nets) and not any(src in net for net in nets)
 
 # ------------------------------------------------------------------------ ARP
 
@@ -163,6 +263,7 @@ class MdnsParser:
         # schickt, faelschlich zum Weiterleiter erklaeren.
         ipv4_src = pkt["IP"].src if pkt.haslayer("IP") else None
         ip = ipv4_src or (pkt[IPv6].src if IPv6 in pkt else None)
+        routed = forwarded_by_router(pkt)
 
         dns = pkt[DNS]
         hostname = None
@@ -203,6 +304,20 @@ class MdnsParser:
 
         if services:
             facts["mdns_services"] = ",".join(sorted(services)[:12])
+
+        # Vom Router aus einem anderen Segment herueberreicht: die IP-Quelle
+        # ist die des eigentlichen Absenders, die MAC die des Routers. Der
+        # Router bekommt nur seine Anwesenheit und die Markierung -- keine
+        # Adresse, keinen Namen. Die Merkmale gehen an das Geraet, dem die
+        # Adresse wirklich gehoert, sofern es bekannt ist.
+        if routed:
+            _REFLECTORS.add(mac)
+            yield Observation(mac=mac, facts={"role": "mdns_reflector"}, source=self.name)
+            if hostname or facts:
+                yield Observation(mac=None, ip=announced_ip or announced_v6 or ipv4_src,
+                                  hostname=hostname, facts=facts, source=self.name)
+            return
+
         if not hostname and not facts:
             # Reine Query ohne Inhalt -- trotzdem Anwesenheitsbeleg.
             yield Observation(mac=mac, ip=ip, source=self.name)
@@ -329,6 +444,16 @@ class SsdpParser:
         # weiter, passt sie nicht mehr zur Absenderadresse -- und die Merkmale
         # gehoeren dann dem Host aus der URL, nicht dem Weiterleiter.
         announced = _host_of(facts.get("upnp_location"))
+
+        # Geroutetes Multicast: LOCATION und IP-Quelle stimmen ueberein, beide
+        # nennen das Geraet im anderen VLAN -- nur die MAC ist die des Routers.
+        # Die Gegenprobe oben greift dann nicht, die Herkunft verraet es.
+        if forwarded_by_router(pkt):
+            _REFLECTORS.add(mac)
+            yield Observation(mac=mac, facts={"role": "ssdp_reflector"}, source=self.name)
+            yield Observation(mac=None, ip=announced or ip, facts=facts, source=self.name)
+            return
+
         if announced and ip and announced != ip:
             _REFLECTORS.add(mac)
             yield Observation(mac=mac, ip=ip, facts={"role": "ssdp_reflector"},

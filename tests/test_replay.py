@@ -443,6 +443,169 @@ def test_mdns_reflector_does_not_absorb_foreign_identities():
     assert sniffer.errors == 0
 
 
+def test_routed_multicast_does_not_hand_the_router_foreign_addresses():
+    """Aus dem echten Netz: auf der Weboberflaechen-Seite standen alle
+    VLAN-Gateways *und* Rechner aus anderen VLANs unter dem Namen eines NAS.
+
+    Der Router holt Multicast aus den anderen VLANs herueber und laesst dabei
+    die IP des eigentlichen Absenders stehen -- nur die MAC ist seine. Der
+    A-Record passt dann zur IP-Quelle, die Reflector-Pruefung schlug nicht an,
+    und der Router bekam Adresse und Namen des NAS."""
+    import tempfile
+
+    from scapy.layers.l2 import Dot1Q
+
+    from nets.collect import parsers
+    from nets.store import Observation, Store
+
+    parsers._REFLECTORS.clear()
+    parsers.LINK_NETWORKS.use({"eth0": ["10.0.0.168/24"]})
+    try:
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        store = Store(tmp.name)
+        sniffer = PassiveSniffer(store, iface="eth0")
+
+        router = "6c:63:f8:00:00:01"      # UDM, Gateway in allen VLANs
+        nas = "00:11:32:00:00:24"         # Synology im VLAN 10
+        store.observe(Observation(mac=router, ip="10.0.0.1", source="arp"))
+        store.observe(Observation(mac=nas, ip="10.10.10.24", source="lease:1"))
+
+        def addresses(mac):
+            return {r["ip"] for r in store.conn.execute(
+                "SELECT a.ip FROM addresses a JOIN devices d ON d.id=a.device_id "
+                "WHERE d.mac=?", (mac,))}
+
+        def device(mac):
+            return store.conn.execute("SELECT * FROM devices WHERE mac=?", (mac,)).fetchone()
+
+        def facts(mac):
+            return {(r["key"], r["value"]) for r in store.conn.execute(
+                "SELECT f.key, f.value FROM facts f JOIN devices d ON d.id=f.device_id "
+                "WHERE d.mac=?", (mac,))}
+
+        # 1) mDNS des NAS, vom Router herueberreicht: IP-Quelle und A-Record
+        #    nennen beide das NAS, die MAC ist die des Routers.
+        sniffer._handle(Ether(bytes(
+            Ether(src=router, dst="01:00:5e:00:00:fb")
+            / IP(src="10.10.10.24", dst="224.0.0.251")
+            / UDP(sport=5353, dport=5353)
+            / DNS(qr=1, aa=1, an=[
+                DNSRR(rrname="Phoenix-NAS.local.", type="A", rdata="10.10.10.24", ttl=120),
+                DNSRR(rrname="Phoenix-NAS._http._tcp.local.", type="TXT",
+                      rdata=[b"model=DS920+"], ttl=120)]))))
+
+        assert not device(router)["hostname"], "der Router erbt den Namen nicht"
+        assert addresses(router) == {"10.0.0.1"}, addresses(router)
+        assert ("model", "DS920+") not in facts(router)
+        assert ("role", "mdns_reflector") in facts(router), "stattdessen: Weiterleiter"
+        assert device(nas)["hostname"] == "Phoenix-NAS", "der Name gehoert dem NAS"
+        assert ("model", "DS920+") in facts(nas)
+
+        # 2) SSDP eines Geraets, das NetS (noch) gar nicht kennt. LOCATION und
+        #    IP-Quelle stimmen ueberein -- auch hier verraet es nur die Herkunft.
+        sniffer._handle(Ether(bytes(
+            Ether(src=router, dst="01:00:5e:7f:ff:fa")
+            / IP(src="10.10.10.203", dst="239.255.255.250")
+            / UDP(sport=1900, dport=1900)
+            / Raw(b"NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                  b"LOCATION: http://10.10.10.203:5000/desc.xml\r\n"
+                  b"SERVER: AirTunes/980.77.5\r\nNTS: ssdp:alive\r\n\r\n"))))
+        assert addresses(router) == {"10.0.0.1"}, addresses(router)
+        assert not any(k == "ssdp_server" for k, _ in facts(router))
+        assert store.conn.execute(
+            "SELECT COUNT(*) n FROM addresses WHERE ip='10.10.10.203'").fetchone()["n"] == 0, \
+            "ein unbekanntes Ziel bekommt keine erfundene MAC"
+
+        # 3) Eine reine Anfrage ohne Inhalt: Anwesenheit ja, fremde Adresse nein.
+        sniffer._handle(Ether(bytes(
+            Ether(src=router, dst="01:00:5e:00:00:fb")
+            / IP(src="10.10.20.7", dst="224.0.0.251")
+            / UDP(sport=5353, dport=5353)
+            / DNS(qr=0, qd=None))))
+        assert addresses(router) == {"10.0.0.1"}, addresses(router)
+
+        # 4) Was im eigenen Segment selbst sendet, bleibt unberuehrt.
+        printer = "00:1b:a9:00:00:50"
+        sniffer._handle(Ether(bytes(
+            Ether(src=printer, dst="01:00:5e:00:00:fb")
+            / IP(src="10.0.0.50", dst="224.0.0.251")
+            / UDP(sport=5353, dport=5353)
+            / DNS(qr=1, aa=1, an=[DNSRR(rrname="drucker.local.", type="A",
+                                        rdata="10.0.0.50", ttl=120)]))))
+        assert device(printer)["hostname"] == "drucker"
+        assert addresses(printer) == {"10.0.0.50"}
+        assert not any(k == "role" for k, _ in facts(printer))
+
+        # 5) Getaggter Rahmen von einem Trunk: ein anderes Segment, nicht
+        #    geroutet. Die Absender-MAC gehoert hier wirklich zur IP.
+        cam = "9c:8e:cd:00:00:77"
+        sniffer._handle(Ether(bytes(
+            Ether(src=cam, dst="01:00:5e:00:00:fb") / Dot1Q(vlan=10)
+            / IP(src="10.10.10.77", dst="224.0.0.251")
+            / UDP(sport=5353, dport=5353)
+            / DNS(qr=1, aa=1, an=[DNSRR(rrname="kamera.local.", type="A",
+                                        rdata="10.10.10.77", ttl=120)]))))
+        assert device(cam)["hostname"] == "kamera"
+        assert addresses(cam) == {"10.10.10.77"}
+
+        # 6) Ein Lausch-Interface ohne eigene IPv4 (README-LXC: ein Interface
+        #    je VLAN, ohne Adresse) laesst keine Aussage zu -- alles wie bisher.
+        parsers.LINK_NETWORKS.use({"eth0": ["10.0.0.168/24"], "eth1": []})
+        vlan_sniffer = PassiveSniffer(store, iface="eth1")
+        tv = "2c:d8:ae:00:00:20"
+        vlan_sniffer._handle(Ether(bytes(
+            Ether(src=tv, dst="01:00:5e:00:00:fb")
+            / IP(src="10.10.20.55", dst="224.0.0.251")
+            / UDP(sport=5353, dport=5353)
+            / DNS(qr=1, aa=1, an=[DNSRR(rrname="tv.local.", type="A",
+                                        rdata="10.10.20.55", ttl=120)]))))
+        assert device(tv)["hostname"] == "tv"
+        assert not any(k == "role" for k, _ in facts(tv))
+        assert sniffer.errors == 0 and vlan_sniffer.errors == 0
+    finally:
+        parsers.LINK_NETWORKS.use(None)
+        parsers._REFLECTORS.clear()
+
+
+def test_link_networks_ignore_host_routes():
+    """Eine /32 sagt nichts darueber, wer sonst im Segment steht. Wuerde sie
+    zaehlen, galt jeder Nachbar als geroutet -- und jedes Geraet als Router."""
+    import json
+    import subprocess
+
+    from nets.collect import parsers
+
+    sample = [
+        {"ifname": "eth0", "addr_info": [
+            {"family": "inet", "local": "10.0.0.168", "prefixlen": 24}]},
+        {"ifname": "wg0", "addr_info": [
+            {"family": "inet", "local": "10.99.0.2", "prefixlen": 32}]},
+        {"ifname": "eth1", "addr_info": []},
+    ]
+
+    class Done:
+        stdout = json.dumps(sample).encode()
+
+    original = subprocess.run
+    subprocess.run = lambda *a, **k: Done()
+    try:
+        nets = parsers._read_ipv4_networks()
+    finally:
+        subprocess.run = original
+    assert [str(n) for n in nets["eth0"]] == ["10.0.0.0/24"]
+    assert "wg0" not in nets and "eth1" not in nets
+
+    def missing(*a, **k):
+        raise FileNotFoundError("ip")
+
+    subprocess.run = missing
+    try:
+        assert parsers._read_ipv4_networks() == {}, "ohne `ip` keine Behauptung"
+    finally:
+        subprocess.run = original
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

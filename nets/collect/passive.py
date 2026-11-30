@@ -57,6 +57,13 @@ class PassiveSniffer:
         source = getattr(pkt, "sniffed_on", None)
         if source:
             self.per_iface[source] = self.per_iface.get(source, 0) + 1
+        elif len(self.ifaces) == 1:
+            # Die Parser brauchen das Interface, um geroutete Rahmen zu
+            # erkennen. Bei nur einem gibt es keine Frage, woher das Paket kam.
+            try:
+                pkt.sniffed_on = self.ifaces[0]
+            except AttributeError:
+                pass
         for parser in self.parsers:
             try:
                 for obs in parser.parse(pkt):

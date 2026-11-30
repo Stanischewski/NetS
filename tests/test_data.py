@@ -461,6 +461,67 @@ def test_repair_detaches_foreign_identity_from_a_reflector():
     assert store.repair_reflector_identities() == 0
 
 
+def test_repair_detaches_addresses_a_router_only_forwarded():
+    """Datenbanken von vor der Korrektur: der Router traegt Adressen aus
+    anderen VLANs, die er nur weitergereicht hat, und den Namen des NAS. Ueber
+    die Adressen landeten fremde Weboberflaechen bei ihm."""
+    import tempfile
+
+    from nets.store import Observation
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    store = Store(tmp.name)
+
+    router, nas, tv = "6c:63:f8:00:00:01", "00:11:32:00:00:24", "2c:d8:ae:00:00:20"
+    store.observe(Observation(mac=router, ip="10.0.0.1", source="arp"))
+    # So kam es vorher hinein: geroutetes mDNS/SSDP mit der MAC des Routers.
+    store.observe(Observation(mac=router, ip="10.10.10.24", source="mdns", hostname="Phoenix-NAS"))
+    store.observe(Observation(mac=router, ip="10.10.10.203", source="ssdp",
+                              facts={"ssdp_server": "AirTunes/980.77.5"}))
+    # Eigene Adresse im anderen VLAN, aus belastbarer Quelle -- bleibt.
+    store.observe(Observation(mac=router, ip="10.10.20.1", source="arp:1"))
+    # Das echte NAS, aus den Leases bekannt, aber aelter als der Router-Eintrag.
+    store.observe(Observation(mac=nas, ip="10.10.10.24", source="lease:1", ts=1000))
+    # Ein Geraet, das nur im fremden Netz steht (Lausch-Port ohne IP): unberuehrt.
+    store.observe(Observation(mac=tv, ip="10.10.30.55", source="mdns", hostname="tv"))
+
+    store.record_web_service({"ip": "10.10.10.24", "port": 5000, "scheme": "http",
+                              "title": "Phoenix-NAS - Synology NAS", "status": 200})
+    store.record_web_service({"ip": "10.10.10.203", "port": 5000, "scheme": "http",
+                              "status": 403})
+
+    def web():
+        return {r["ip"]: r["hostname"] or r["mac"] for r in store.web_services()}
+
+    assert web()["10.10.10.24"] == "Phoenix-NAS"
+    rid = store.conn.execute("SELECT id FROM devices WHERE mac=?", (router,)).fetchone()["id"]
+    assert store.conn.execute("SELECT hostname FROM devices WHERE id=?",
+                              (rid,)).fetchone()["hostname"] == "Phoenix-NAS"
+
+    assert store.detach_forwarded_addresses([]) == 0, "ohne eigene Netze keine Aussage"
+    assert store.detach_forwarded_addresses(["10.0.0.0/24"]) == 2
+    store.repair_reflector_identities()
+
+    def addresses(mac):
+        return {r["ip"] for r in store.conn.execute(
+            "SELECT a.ip FROM addresses a JOIN devices d ON d.id=a.device_id WHERE d.mac=?", (mac,))}
+
+    assert addresses(router) == {"10.0.0.1", "10.10.20.1"}, addresses(router)
+    assert addresses(tv) == {"10.10.30.55"}, "nur im fremden Netz: nicht beurteilbar"
+    assert store.conn.execute("SELECT hostname FROM devices WHERE id=?",
+                              (rid,)).fetchone()["hostname"] is None, "der fremde Name ist weg"
+
+    assert web()["10.10.10.24"] == nas, "die Oberflaeche gehoert jetzt dem NAS"
+    assert web()["10.10.10.203"] is None, "niemand bekannt -- lieber leer als falsch"
+    stored = {r["ip"]: r["device_id"] for r in
+              store.conn.execute("SELECT ip, device_id FROM web_services")}
+    assert stored["10.10.10.203"] is None and stored["10.10.10.24"] != rid
+
+    # Idempotent.
+    assert store.detach_forwarded_addresses(["10.0.0.0/24"]) == 0
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):
