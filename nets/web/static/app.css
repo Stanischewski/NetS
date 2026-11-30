@@ -177,3 +177,20 @@ a { color: var(--accent); }
 dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 5px 16px; margin: 0; }
 dl.kv dt { color: var(--muted); font-size: 12px; }
 dl.kv dd { margin: 0; word-break: break-word; }
+
+/* Info */
+header h1 .version { font-size: 11px; font-weight: 400; letter-spacing: 0;
+                     color: var(--muted); margin-left: 4px; }
+.about-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+              gap: 0 16px; }
+/* Sonst weitet eine lange Befehlszeile die Spalte auf, statt im Block zu scrollen. */
+.about-grid > * { min-width: 0; }
+.about-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.about-head .big { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+pre.code { background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px;
+           padding: 10px 12px; margin: 8px 0 0; overflow-x: auto;
+           font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; }
+details.license { margin-top: 10px; }
+details.license summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+details.license pre { white-space: pre-wrap; font-size: 12px; color: var(--muted);
+                      max-height: 320px; overflow: auto; }

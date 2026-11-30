@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -972,6 +973,90 @@ def test_api_end_to_end():
         assert client.get("/api/settings").json()["subnets"] == "192.168.1.0/24"
 
         assert client.get("/api/topology").status_code == 200
+
+
+def test_about_reports_version_and_compares_releases():
+    """Die Info-Seite: was installiert ist, ob es Neueres gibt -- und dass ein
+    Ausfall von GitHub die Seite nicht mitreisst."""
+    import asyncio
+
+    import httpx
+
+    from nets import __version__, about
+
+    assert about.parse_version("v0.1.2") == (0, 1, 2)
+    assert about.parse_version("0.1.1-1") == (0, 1, 1), "Debian-Revision zaehlt nicht"
+    assert about.compare("0.1.1", "v0.1.2") < 0
+    assert about.compare("0.1.1", "v0.1.1") == 0
+    assert about.compare("0.1.10", "v0.1.9") > 0, "numerisch, nicht als Text"
+    assert about.compare("0.2", "v0.2.0") == 0
+
+    info = about.info("/nicht/vorhanden.db")
+    assert info["version"] == __version__
+    assert info["license"] == "MIT" and "MIT License" in (info["license_text"] or "")
+    assert info["links"]["repository"].startswith("https://github.com/")
+    assert info["installation"]["kind"] in ("deb", "venv", "source", "other")
+    assert {c["name"] for c in info["components"]} >= {"scapy", "fastapi", "httpx"}
+
+    seen = []
+
+    def github(tag=None, status=200):
+        def handler(request):
+            seen.append(str(request.url))
+            assert request.headers["user-agent"].startswith("NetS/")
+            if status != 200:
+                return httpx.Response(status, json={"message": "x"})
+            return httpx.Response(200, json={
+                "tag_name": tag, "name": f"NetS {tag}", "published_at": "2026-09-04T09:38:50Z",
+                "html_url": f"https://github.com/x/releases/tag/{tag}",
+                "assets": [{"name": "nets_latest_all.deb"}]})
+        return httpx.MockTransport(handler)
+
+    newer = asyncio.run(about.latest_release(force=True, transport=github("v99.0.0")))
+    assert newer["state"] == "update" and newer["tag"] == "v99.0.0", newer
+    assert seen[-1].endswith("/releases/latest")
+
+    # Gepuffert: ohne force keine zweite Anfrage.
+    count = len(seen)
+    asyncio.run(about.latest_release(transport=github("v99.0.0")))
+    assert len(seen) == count, "das Oeffnen der Seite fragt nicht jedes Mal nach draussen"
+
+    same = asyncio.run(about.latest_release(force=True, transport=github(f"v{__version__}")))
+    assert same["state"] == "current"
+    assert asyncio.run(about.latest_release(
+        force=True, transport=github("v0.0.1")))["state"] == "ahead"
+
+    missing = asyncio.run(about.latest_release(force=True, transport=github(status=404)))
+    assert "noch keine Version" in missing["error"]
+
+    def offline(request):
+        raise httpx.ConnectError("Netz weg")
+
+    down = asyncio.run(about.latest_release(force=True, transport=httpx.MockTransport(offline)))
+    assert down["error"] and "state" not in down
+    about._latest.clear()
+
+
+def test_api_about():
+    from fastapi.testclient import TestClient
+
+    from nets import __version__, about
+    from nets.web.app import create_app
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    app = create_app(tmp.name)
+    with TestClient(app) as client:
+        assert client.get("/api/status").json()["version"] == __version__
+        data = client.get("/api/about").json()
+        assert data["version"] == __version__
+        assert data["runtime"]["db_path"] == tmp.name and data["runtime"]["db_bytes"] > 0
+
+        # Gepuffertes Ergebnis statt Netzzugriff im Test.
+        about._latest.update({"installed": __version__, "tag": "v9.9.9", "state": "update",
+                              "checked_at": int(time.time())})
+        assert client.get("/api/about/latest").json()["tag"] == "v9.9.9"
+        about._latest.clear()
 
 
 if __name__ == "__main__":

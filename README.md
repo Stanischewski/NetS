@@ -55,6 +55,29 @@ Verglichen wird dabei nur IPv4 gegen IPv4 — der A-Record ist immer IPv4, und
 ein Vergleich gegen eine IPv6-Absenderadresse würde jedes Gerät, das mDNS über
 IPv6 schickt, fälschlich zum Weiterleiter erklären.
 
+**Geroutetes Multicast** ist der zweite Weg, auf dem ein Router fremde
+Identitäten einsammelt, und die A-Record-Prüfung sieht ihn nicht. Holt der
+Router mDNS oder SSDP per Multicast-Routing (IGMP-Proxy, manche Repeater) aus
+einem anderen VLAN herüber, bleibt die **IP des eigentlichen Absenders** im
+Paket stehen, nur die MAC ist seine. A-Record bzw. LOCATION passen dann zur
+IP-Quelle, und alles sieht nach einer gewöhnlichen Ankündigung aus. Beim
+Anwender standen so alle VLAN-Gateways und mehrere Rechner aus anderen VLANs
+unter dem Namen eines NAS.
+
+Erkennbar ist es an der Herkunft: Liegt die IP-Quelle nicht im Netz des
+Interfaces, auf dem der Rahmen ankam, kann die Absender-MAC nicht zu ihr
+gehören. Der Router bekommt dann nur Anwesenheit und `role=mdns_reflector`
+bzw. `ssdp_reflector`; die Merkmale gehen an das Gerät, dem die Adresse laut
+Inventar gehört. Ein Interface ohne eigene IPv4 (reiner Lausch-Port für ein
+VLAN) und getaggte Rahmen von einem Trunk lassen keine Aussage zu — dort bleibt
+alles wie bisher.
+
+Bestehende Datenbanken räumt der Wartungslauf beim Start auf: Adressen, die
+nur aus mDNS/SSDP stammen und außerhalb jedes eigenen Netzes liegen, werden von
+Geräten gelöst, die zugleich im eigenen Netz stehen. Die Weboberflächen-Seite
+löst das Gerät jetzt ohnehin bei jedem Aufruf über die IP auf, statt die beim
+Fund gespeicherte Zuordnung zu zeigen.
+
 ### Mehrere Subnetze
 
 Der wichtigste Satz zuerst: **ARP überquert keinen Router.** Ein ARP-Sweep
@@ -587,6 +610,12 @@ WebUI auf Port 8080:
 * **Infrastruktur** — Switches/APs anlegen, Verbindung testen, sofort abfragen.
 * **Einstellungen** — Interface, Subnetze, Intervalle, WLAN-Mitschnitt,
   Aufbewahrung, Datenpflege und Sicherung.
+* **Info** — installierte Version und Installationsart, neueste Version laut
+  GitHub samt passendem Update-Befehl, Repository, Lizenz, Python- und
+  Systemkomponenten. Das ist die einzige Stelle, an der NetS von sich aus nach
+  draußen fragt: eine Anfrage an die GitHub-API, nur beim Öffnen der Seite,
+  höchstens stündlich. Die Version steht außerdem oben neben dem Namen — bei
+  einer Fehlermeldung die erste Frage.
 
 ## Weboberflächen finden
 

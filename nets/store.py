@@ -61,6 +61,10 @@ class Store:
         self._lock = threading.Lock()
 
     @property
+    def path(self) -> str:
+        return self._path
+
+    @property
     def conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
@@ -470,12 +474,23 @@ class Store:
             )
 
     def web_services(self) -> list[dict]:
-        """Alle bekannten Oberflaechen, mit dem Geraet dahinter."""
+        """Alle bekannten Oberflaechen, mit dem Geraet dahinter.
+
+        Das Geraet wird ueber die IP *jetzt* aufgeloest, nicht ueber die beim
+        Fund gespeicherte Zuordnung. Wechselt eine Adresse den Besitzer --
+        neue DHCP-Lease, oder eine faelschlich zugeordnete Adresse wird
+        abgeloest --, stuende die Oberflaeche sonst dauerhaft beim falschen.
+        """
         return [dict(r) for r in self.conn.execute(
             """
-            SELECT w.*, d.mac, d.label, d.hostname, d.vendor, d.os_guess, d.device_type
+            SELECT w.id, w.ip, w.port, w.scheme, w.title, w.server, w.status,
+                   w.redirect, w.source, w.first_seen, w.last_seen,
+                   d.id AS device_id, d.mac, d.label, d.hostname, d.vendor,
+                   d.os_guess, d.device_type
             FROM web_services w
-            LEFT JOIN devices d ON d.id = w.device_id
+            LEFT JOIN devices d ON d.id = (
+                SELECT a.device_id FROM addresses a WHERE a.ip = w.ip
+                ORDER BY a.last_seen DESC LIMIT 1)
             ORDER BY w.ip, w.port
             """
         )]
@@ -610,6 +625,81 @@ class Store:
             )
 
     # ------------------------------------------------------------- Ableitungen
+
+    def detach_forwarded_addresses(self, local_networks: list[str]) -> int:
+        """Adressen abloesen, die einem Router nur durchs Weiterleiten zufielen.
+
+        Holt ein Router Multicast aus einem anderen VLAN herueber, behaelt das
+        Paket die IP des eigentlichen Absenders und traegt die MAC des
+        Routers. Vor der Korrektur im Parser landete diese IP deshalb beim
+        Router -- und mit ihr Hostname und jede Weboberflaeche des fremden
+        Geraets. Beim Anwender standen so alle VLAN-Gateways und mehrere
+        Rechner aus anderen VLANs unter dem Namen eines NAS.
+
+        Erkennbar ist das auch ohne Paket: eine Adresse, die nur aus mDNS oder
+        SSDP stammt und ausserhalb jedes eigenen Netzes liegt -- an einem
+        Geraet, das zugleich eine Adresse *in* einem eigenen Netz hat. Es
+        steht also in unserem Segment; was es darueber hinaus per Multicast
+        gesagt haben soll, kam ueber einen Router. Der wird dabei als
+        Weiterleiter markiert, damit `repair_reflector_identities` auch die
+        geerbten Merkmale abloest.
+
+        Ein Geraet, das nur in einem fremden Netz Adressen hat (Lausch-Port
+        ohne eigene IP in diesem VLAN), bleibt unangetastet.
+        """
+        nets = []
+        for entry in local_networks or ():
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+            if net.version == 4 and net.prefixlen < 32:
+                nets.append(net)
+        if not nets:
+            return 0
+
+        def is_local(ip: str) -> bool:
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                return True  # im Zweifel nichts anfassen
+            return any(addr in net for net in nets)
+
+        rows = self.conn.execute(
+            "SELECT id, device_id, ip, source FROM addresses WHERE family=4"
+        ).fetchall()
+        anchored = {r["device_id"] for r in rows if is_local(r["ip"])}
+        stale = [
+            r for r in rows
+            if r["source"] in ("mdns", "ssdp") and r["device_id"] in anchored
+            and not is_local(r["ip"])
+        ]
+        if not stale:
+            return 0
+
+        ts = util.now()
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                cur.executemany("DELETE FROM addresses WHERE id=?", [(r["id"],) for r in stale])
+                for device_id, source in {(r["device_id"], r["source"]) for r in stale}:
+                    self._record_fact(cur, device_id, ts, source, "role", f"{source}_reflector")
+                # Die gespeicherte Zuordnung der Weboberflaechen nachziehen --
+                # sonst haengen sie bis zum naechsten Fund am Router.
+                cur.execute(
+                    "UPDATE web_services SET device_id = ("
+                    "  SELECT a.device_id FROM addresses a WHERE a.ip = web_services.ip"
+                    "  ORDER BY a.last_seen DESC LIMIT 1)"
+                )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        log.info("%d weitergeleitete Adressen von %d Geraet(en) abgeloest: %s",
+                 len(stale), len({r["device_id"] for r in stale}),
+                 ", ".join(sorted({r["ip"] for r in stale}))[:300])
+        return len(stale)
 
     def repair_reflector_identities(self) -> int:
         """Fremde Identitaeten von einem Weiterleiter wieder abloesen.

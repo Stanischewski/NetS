@@ -18,6 +18,7 @@ from .collect.active import (
     icmpv6_sweep,
     interface_for,
     is_local_network,
+    local_networks,
     read_local_neighbours,
     routed_networks,
     routed_sweep,
@@ -372,7 +373,14 @@ class Daemon:
             log.info("%d Geraete als statisch adressiert markiert", marked)
         # Erst reparieren, dann ableiten: eine fremde Identitaet am
         # Weiterleiter wuerde sonst gleich wieder in einen Geraetetyp
-        # uebersetzt.
+        # uebersetzt. Die Adressen zuerst -- das markiert den Router, und
+        # erst die Markierung loest die geerbten Namen ab.
+        try:
+            own = await local_networks()
+        except Exception as exc:  # ohne `ip` laesst sich nichts beurteilen
+            log.debug("Eigene Netze nicht lesbar: %s", exc)
+            own = []
+        await asyncio.to_thread(self.store.detach_forwarded_addresses, own)
         await asyncio.to_thread(self.store.repair_reflector_identities)
         identified = await asyncio.to_thread(self.store.refresh_identities)
         log.info("%d Geraete mit abgeleiteter Identitaet", identified)

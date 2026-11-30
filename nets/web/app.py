@@ -17,7 +17,7 @@ from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .. import adapters, topology
+from .. import __version__, about, adapters, topology
 from ..collect.active import nmap_scan
 from ..daemon import DEFAULTS, Daemon
 from ..store import PRESENCE_BUCKET, Store, json_config
@@ -86,7 +86,20 @@ def create_app(db_path: str) -> FastAPI:
             """,
             (now() - 600,),
         ).fetchone()
-        return {"counts": dict(counts), **daemon().status()}
+        return {"counts": dict(counts), "version": __version__, **daemon().status()}
+
+    # -------------------------------------------------------------------- Info
+
+    @app.get("/api/about")
+    def api_about():
+        """Version, Installationsart, Lizenz, Komponenten -- alles lokal."""
+        return about.info(store().path)
+
+    @app.get("/api/about/latest")
+    async def api_about_latest(refresh: bool = False):
+        """Neueste veroeffentlichte Version. Die einzige Anfrage nach draussen,
+        und nur, wenn jemand die Info-Seite oeffnet."""
+        return await about.latest_release(force=refresh)
 
     # ----------------------------------------------------------------- Geraete
 

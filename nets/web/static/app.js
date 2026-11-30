@@ -68,6 +68,7 @@ document.querySelectorAll("#tabs button").forEach((btn) => {
     if (btn.dataset.tab === "infra") loadInfra();
     if (btn.dataset.tab === "settings") { loadSettings(); loadData(); }
     if (btn.dataset.tab === "devices") loadDevices();
+    if (btn.dataset.tab === "about") loadAbout();
   });
 });
 
@@ -91,6 +92,7 @@ async function loadStatus() {
     document.getElementById("health").textContent = "Backend nicht erreichbar";
     return;
   }
+  document.getElementById("version").textContent = s.version ? `v${s.version}` : "";
   const c = s.counts;
   const stats = [
     ["Geräte gesamt", c.devices],
@@ -1194,6 +1196,162 @@ document.getElementById("run-sweep").onclick = async (e) => {
   }
   e.target.disabled = false;
 };
+
+// ---------------------------------------------------------------------- Info
+
+const fmtDate = (value) => {
+  if (!value) return "—";
+  const d = typeof value === "number" ? new Date(value * 1000) : new Date(value);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleDateString("de-DE");
+};
+
+/** Wie steht die installierte Version zum letzten Release? */
+function releaseState(latest) {
+  if (!latest) return { cls: "", text: "wird geprüft …" };
+  if (latest.error) return { cls: "err", text: "Prüfung fehlgeschlagen" };
+  if (latest.state === "update") return { cls: "warn", text: `Update verfügbar: ${latest.tag}` };
+  if (latest.state === "ahead") return { cls: "info", text: "neuer als das letzte Release" };
+  return { cls: "ok", text: "aktuell" };
+}
+
+/** Der Weg zur neuen Version hängt davon ab, wie installiert wurde. */
+function updateCommands(install, links) {
+  if (!install) return [];
+  if (install.kind === "deb") return [
+    `wget ${links.repository}/releases/latest/download/nets_latest_all.deb`,
+    "apt update",
+    "apt install --no-install-recommends ./nets_latest_all.deb",
+  ];
+  if (install.kind === "venv") return [
+    "# im Klon des Repositorys:",
+    "git pull",
+    "bash deploy/install.sh --venv",
+  ];
+  if (install.kind === "source") return [`git -C ${install.path} pull`, "systemctl restart nets"];
+  return [];
+}
+
+/** replaceChildren macht aus null den Text „null“ -- Leeres hier aussortieren. */
+const fill = (id, ...kids) => document.getElementById(id)
+  .replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false));
+
+const extLink = (href, text) => el("a", { href, target: "_blank", rel: "noopener" }, text || href);
+
+let aboutInfo = null;
+
+async function loadAbout(refresh = false) {
+  if (!aboutInfo || refresh) aboutInfo = await api.get("/api/about");
+  renderAbout(null);
+  let latest;
+  try {
+    latest = await api.get(`/api/about/latest${refresh ? "?refresh=true" : ""}`);
+  } catch (err) {
+    latest = { error: String(err) };
+  }
+  renderAbout(latest);
+}
+
+function renderAbout(latest) {
+  const a = aboutInfo;
+  const inst = a.installation || {};
+  const state = releaseState(latest);
+  const commands = latest?.state === "update" ? updateCommands(inst, a.links) : [];
+
+  const refresh = el("button", { onclick: (e) => { e.target.disabled = true; loadAbout(true); } },
+    "Erneut prüfen");
+
+  fill("about-version", 
+    el("div", { class: "about-head" },
+      el("span", { class: "big" }, `NetS ${a.version}`),
+      el("span", { class: `pill ${state.cls}` }, state.text)),
+    el("dl", { class: "kv" },
+      el("dt", {}, "Installiert"),
+      el("dd", {}, `${a.version} · ${inst.label || "unbekannt"}`),
+      el("dt", {}, "Neueste Version"),
+      el("dd", {}, !latest ? "…"
+        : latest.error ? el("span", { class: "muted" }, latest.error)
+        : [extLink(latest.url, latest.tag), ` vom ${fmtDate(latest.published_at)}`]),
+      el("dt", {}, "Geprüft"),
+      el("dd", {}, latest?.checked_at ? ago(latest.checked_at) : "—"),
+    ),
+    commands.length ? el("div", {},
+      el("p", { class: "muted", style: "margin:12px 0 0" },
+        inst.kind === "deb"
+          ? "Aktualisieren (als root; sonst sudo davor). Einstellungen und Daten bleiben erhalten:"
+          : "Aktualisieren:"),
+      el("pre", { class: "code" }, commands.join("\n")),
+    ) : null,
+    el("div", { class: "row" }, refresh,
+      el("span", { class: "muted" },
+        "Fragt einmal bei GitHub nach, wenn diese Seite geöffnet wird — höchstens stündlich.")),
+  );
+
+  fill("about-project", 
+    el("p", { style: "margin:0 0 12px" }, a.description),
+    el("dl", { class: "kv" },
+      el("dt", {}, "Repository"), el("dd", {}, extLink(a.links.repository)),
+      el("dt", {}, "Releases"), el("dd", {}, extLink(a.links.releases, "alle Versionen")),
+      el("dt", {}, "Dokumentation"), el("dd", {}, extLink(a.links.readme, "README")),
+      el("dt", {}, "Fehler melden"), el("dd", {}, extLink(a.links.issues, "Issues")),
+      el("dt", {}, "Lizenz"), el("dd", {}, extLink(a.links.license, a.license)),
+    ),
+    a.license_text ? el("details", { class: "license" },
+      el("summary", {}, "Lizenztext anzeigen"),
+      el("pre", {}, a.license_text)) : null,
+  );
+
+  const r = a.runtime || {};
+  fill("about-system", 
+    el("dl", { class: "kv" },
+      el("dt", {}, "Installationsart"), el("dd", {}, inst.label || "—"),
+      el("dt", {}, "Programmpfad"), el("dd", { class: "mono" }, inst.path || "—"),
+      inst.commit ? [
+        el("dt", {}, "Stand"),
+        el("dd", { class: "mono" }, `${inst.commit}${inst.branch ? ` (${inst.branch})` : ""}`),
+      ] : null,
+      el("dt", {}, "Dienst läuft seit"),
+      el("dd", {}, `${new Date(a.started * 1000).toLocaleString("de-DE")} (${ago(a.started)})`),
+      el("dt", {}, "Python"), el("dd", {}, r.python || "—"),
+      el("dt", {}, "Betriebssystem"),
+      el("dd", {}, [r.os, r.kernel && `Kernel ${r.kernel}`].filter(Boolean).join(" · ") || "—"),
+      el("dt", {}, "SQLite"), el("dd", {}, r.sqlite || "—"),
+      el("dt", {}, "Datenbank"),
+      el("dd", { class: "mono" }, r.db_path
+        ? `${r.db_path}${r.db_bytes != null ? ` · ${BYTES(r.db_bytes)}` : ""}` : "—"),
+      el("dt", {}, "Herstellerdatenbank"),
+      el("dd", {}, r.oui_entries
+        ? `${r.oui_entries.toLocaleString("de-DE")} Präfixe, Stand ${fmtDate(r.oui_updated)}`
+        : el("span", { class: "muted" }, "leer — „nets oui-update“ ausführen")),
+    ),
+  );
+
+  const toolState = (t) => {
+    // libpcap ist kein Programm, sondern eine Bibliothek: dort meldet der
+    // Server, ob sie Filter übersetzt -- oder dass er es nicht sagen kann.
+    const present = t.name === "libpcap" ? t.available : Boolean(t.path);
+    if (present === true) return el("span", { class: "pill ok" }, "vorhanden");
+    if (present == null) return el("span", { class: "pill" }, "unklar");
+    return el("span", { class: `pill ${t.required ? "err" : "warn"}` },
+      t.required ? "fehlt" : "fehlt (optional)");
+  };
+
+  fill("about-components", 
+    el("div", { class: "scroll" }, el("table", {},
+      el("thead", {}, el("tr", {},
+        el("th", {}, "Komponente"), el("th", {}, "Version / Status"), el("th", {}, "wofür"))),
+      el("tbody", {},
+        ...(a.components || []).map((c) => el("tr", {},
+          el("td", {}, c.name),
+          el("td", { class: "mono" }, c.version || "—"),
+          el("td", { class: "muted" }, c.purpose))),
+        ...(a.tools || []).map((t) => el("tr", {},
+          el("td", {}, t.name),
+          el("td", {}, toolState(t), t.path ? el("span", { class: "muted mono" }, `  ${t.path}`) : null),
+          el("td", { class: "muted" }, t.purpose))),
+      ),
+    )),
+  );
+}
 
 // ------------------------------------------------------------------- Start
 

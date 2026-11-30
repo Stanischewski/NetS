@@ -52,6 +52,8 @@ install -Dm644 deploy/debian/nets.service "$BUILD/lib/systemd/system/nets.servic
 install -Dm644 deploy/debian/default      "$BUILD/etc/default/nets"
 install -Dm644 README.md                  "$BUILD/usr/share/doc/nets/README.md"
 install -Dm644 deploy/README-LXC.md       "$BUILD/usr/share/doc/nets/README-LXC.md"
+# Debian-Konvention fuer den Lizenztext; die Info-Seite liest ihn von dort.
+install -Dm644 LICENSE                    "$BUILD/usr/share/doc/nets/copyright"
 
 for script in postinst prerm postrm; do
   install -Dm755 "deploy/debian/$script" "$BUILD/DEBIAN/$script"
