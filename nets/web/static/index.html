@@ -8,7 +8,7 @@
 </head>
 <body>
 <header>
-  <h1>NetS</h1>
+  <h1>NetS <span id="version" class="version"></span></h1>
   <nav id="tabs">
     <button data-tab="overview" class="active">Übersicht</button>
     <button data-tab="devices">Geräte</button>
@@ -16,6 +16,7 @@
     <button data-tab="web">Weboberflächen</button>
     <button data-tab="infra">Infrastruktur</button>
     <button data-tab="settings">Einstellungen</button>
+    <button data-tab="about">Info</button>
   </nav>
   <span id="health" class="pill"></span>
 </header>
@@ -156,6 +157,27 @@
         <input id="config-file" type="file" accept="application/json,.json" hidden>
         <span id="backup-msg" class="muted"></span>
       </div>
+    </div>
+  </section>
+  <!-- Info -->
+  <section id="tab-about" class="tab">
+    <div class="about-grid">
+      <div class="card">
+        <h2>Version</h2>
+        <div id="about-version"></div>
+      </div>
+      <div class="card">
+        <h2>Projekt</h2>
+        <div id="about-project"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>System</h2>
+      <div id="about-system"></div>
+    </div>
+    <div class="card">
+      <h2>Komponenten</h2>
+      <div id="about-components"></div>
     </div>
   </section>
 </main>

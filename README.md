@@ -610,6 +610,12 @@ WebUI auf Port 8080:
 * **Infrastruktur** — Switches/APs anlegen, Verbindung testen, sofort abfragen.
 * **Einstellungen** — Interface, Subnetze, Intervalle, WLAN-Mitschnitt,
   Aufbewahrung, Datenpflege und Sicherung.
+* **Info** — installierte Version und Installationsart, neueste Version laut
+  GitHub samt passendem Update-Befehl, Repository, Lizenz, Python- und
+  Systemkomponenten. Das ist die einzige Stelle, an der NetS von sich aus nach
+  draußen fragt: eine Anfrage an die GitHub-API, nur beim Öffnen der Seite,
+  höchstens stündlich. Die Version steht außerdem oben neben dem Namen — bei
+  einer Fehlermeldung die erste Frage.
 
 ## Weboberflächen finden
 

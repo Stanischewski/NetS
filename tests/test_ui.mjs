@@ -240,6 +240,27 @@ check("Web: Spalten haben alle einen Textwert für den Vergleich",
 check("Sortierung wird geteilt, nicht kopiert",
   run("typeof sortRows === 'function' && typeof sortableHead === 'function'"));
 
+// --- Info: Versionsstand und Update-Weg ---
+const state = (latest) => run(`releaseState(${JSON.stringify(latest)})`);
+check("Info: Update wird als Warnung mit Tag gemeldet",
+  state({ state: "update", tag: "v0.2.0" }).cls === "warn"
+    && state({ state: "update", tag: "v0.2.0" }).text.includes("v0.2.0"));
+check("Info: aktuell", state({ state: "current", tag: "v0.1.1" }).cls === "ok");
+check("Info: Entwicklungsstand neuer als Release", state({ state: "ahead" }).cls === "info");
+check("Info: Fehler der Prüfung bleibt sichtbar", state({ error: "offline" }).cls === "err");
+check("Info: ohne Antwort noch in Prüfung", state(null).text.includes("geprüft"));
+
+const links = { repository: "https://github.com/Stanischewski/NetS" };
+const cmds = (inst) => run(`updateCommands(${JSON.stringify(inst)}, ${JSON.stringify(links)})`);
+const deb = cmds({ kind: "deb" });
+check("Info: Paket wird über die feste Release-URL aktualisiert",
+  deb[0] === "wget https://github.com/Stanischewski/NetS/releases/latest/download/nets_latest_all.deb"
+    && deb.some((c) => c.includes("apt install") && c.includes("nets_latest_all.deb")),
+  JSON.stringify(deb));
+check("Info: Quellbaum per git pull im richtigen Verzeichnis",
+  cmds({ kind: "source", path: "/srv/nets" })[0] === "git -C /srv/nets pull");
+check("Info: unbekannte Installation ohne erfundene Befehle", cmds({ kind: "other" }).length === 0);
+
 console.log(fails ? `\n${fails} Prüfung(en) fehlgeschlagen` : "\nalles gruen");
 console.log("\n--- Markdown-Auszug ---\n" + mdLines.slice(4, 9).join("\n"));
 process.exit(fails ? 1 : 0);

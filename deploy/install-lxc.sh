@@ -17,7 +17,7 @@ apt-get install -y --no-install-recommends \
 
 echo "==> Code nach ${TARGET} kopieren"
 mkdir -p "$TARGET"
-cp -r "$REPO_SRC"/{nets,requirements.txt,pyproject.toml} "$TARGET"/
+cp -r "$REPO_SRC"/{nets,requirements.txt,pyproject.toml,LICENSE} "$TARGET"/
 
 echo "==> Virtualenv anlegen"
 python3 -m venv "$TARGET/.venv"
